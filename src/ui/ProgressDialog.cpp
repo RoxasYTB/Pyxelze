@@ -9,8 +9,8 @@
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QProcess>
 #include <QApplication>
+#include <atomic>
 
 static QString progressStepText(const QString& step) {
     if (step.isEmpty()) return {};
@@ -27,15 +27,6 @@ static void parseProgressLine(const QString& line, ProgressDialog& dlg) {
     const auto total = parts[1].toLongLong();
     const auto step = parts.size() >= 3 ? parts[2].trimmed() : QString();
     dlg.setProgressState(current, total, step);
-}
-
-static void consumeProgressBuffer(QByteArray& buffer, ProgressDialog& dlg) {
-    while (buffer.contains('\n')) {
-        const int idx = buffer.indexOf('\n');
-        const auto line = QString::fromUtf8(buffer.left(idx)).trimmed();
-        buffer.remove(0, idx + 1);
-        parseProgressLine(line, dlg);
-    }
 }
 
 ProgressDialog::ProgressDialog(QWidget* parent, const QString& title, const QString& message)
@@ -76,7 +67,10 @@ ProgressDialog::ProgressDialog(QWidget* parent, const QString& title, const QStr
 
     auto* btnCancel = new QPushButton(L::get("process.cancel"));
     layout->addWidget(btnCancel, 0, Qt::AlignRight);
-    connect(btnCancel, &QPushButton::clicked, this, [this]{ m_cancelled = true; });
+    connect(btnCancel, &QPushButton::clicked, this, [this]{
+        m_cancelled = true;
+        emit cancelRequested();
+    });
 
     connect(&m_elapsedTimer, &QTimer::timeout, this, &ProgressDialog::updateElapsed);
     setProgressState(0, 100, {});
@@ -115,9 +109,9 @@ void ProgressDialog::updateElapsed() {
 void ProgressDialog::setProgressState(qint64 current, qint64 total, const QString& step) {
     m_progressCurrent = qMax<qint64>(0, current);
     m_progressTotal = total > 0 ? total : 100;
-    const auto percent = m_progressTotal > 0
-        ? static_cast<int>((m_progressCurrent * 100) / m_progressTotal)
-        : static_cast<int>(m_progressCurrent);
+    const auto percent = static_cast<int>(
+        (static_cast<double>(m_progressCurrent) * 100.0)
+        / static_cast<double>(m_progressTotal));
     m_realPercent = qBound(0, percent, 100);
     m_bar->setValue(m_realPercent);
     updateElapsed();
@@ -143,86 +137,61 @@ QString ProgressDialog::formatDuration(qint64 ms) {
 
 ProcessResult ProgressDialog::runRoxWithProgress(QWidget* parent, const QString& title, const QString& message, const QStringList& args) {
     ProgressDialog dlg(parent, title, message);
+    // Modal: the old non-modal dialog + processEvents() loop let the user
+    // start a second operation (or close the main window) while this one
+    // was still running on the same archive.
+    dlg.setModal(true);
     dlg.show();
     QApplication::processEvents();
 
-    auto roxPath = RoxRunner::roxPath();
-    if (roxPath.isEmpty())
-        return {-1, {}, QStringLiteral("roxify_native not found")};
-
-    QProcess proc;
-    proc.setProcessChannelMode(QProcess::SeparateChannels);
-    proc.start(roxPath, args);
-
-    if (!proc.waitForStarted(5000)) {
-        dlg.close();
-        return {-1, {}, QStringLiteral("Failed to start")};
+    if (RoxRunner::roxPath().isEmpty()) {
+        ProcessResult result;
+        result.failedToStart = true;
+        result.stdErr = QStringLiteral("roxify_native not found");
+        return result;
     }
 
     dlg.m_clock.start();
     dlg.m_elapsedTimer.start(250);
 
-    QByteArray stdoutBuf;
-    QByteArray stderrBuf;
+    std::atomic<bool> cancelFlag{false};
+    QObject::connect(&dlg, &ProgressDialog::cancelRequested, &dlg,
+                     [&cancelFlag] { cancelFlag.store(true); });
 
-    while (!proc.waitForFinished(50)) {
-        QApplication::processEvents();
+    ProcessOptions options;
+    options.timeoutMs = 1800000; // 30 min, as before
+    options.cancelFlag = &cancelFlag;
+    options.excludeUserInput = false; // modal dialog needs its Cancel button
+    // Progress lines are parsed as they stream in. The full output is kept
+    // by the runner: the old implementation consumed lines out of its only
+    // buffer, so the returned stdout/stderr had lost everything except the
+    // last partial line — which broke passphrase-error detection and error
+    // reporting for every operation run through this dialog.
+    options.onStdoutLine = [&dlg](const QString& line) { parseProgressLine(line, dlg); };
+    options.onStderrLine = [&dlg](const QString& line) { parseProgressLine(line, dlg); };
 
-        auto outData = proc.readAllStandardOutput();
-        if (!outData.isEmpty()) {
-            stdoutBuf.append(outData);
-            consumeProgressBuffer(stdoutBuf, dlg);
-        }
-
-        auto errData = proc.readAllStandardError();
-        if (!errData.isEmpty()) {
-            stderrBuf.append(errData);
-            consumeProgressBuffer(stderrBuf, dlg);
-        }
-
-        if (dlg.m_cancelled) {
-            proc.kill();
-            proc.waitForFinished(2000);
-            ProcessHelper::logRoxTiming(args, dlg.m_clock.elapsed(), -1);
-            dlg.close();
-            return {-1, {}, QStringLiteral("Cancelled")};
-        }
-        if (dlg.m_clock.elapsed() > 1800000) {
-            proc.kill();
-            proc.waitForFinished(2000);
-            ProcessHelper::logRoxTiming(args, dlg.m_clock.elapsed(), -1);
-            dlg.close();
-            return {-1, {}, QStringLiteral("Timeout")};
-        }
-    }
-
-    stdoutBuf.append(proc.readAllStandardOutput());
-    stderrBuf.append(proc.readAllStandardError());
-    consumeProgressBuffer(stdoutBuf, dlg);
-    consumeProgressBuffer(stderrBuf, dlg);
-    parseProgressLine(QString::fromUtf8(stdoutBuf).trimmed(), dlg);
-    parseProgressLine(QString::fromUtf8(stderrBuf).trimmed(), dlg);
+    auto result = ProcessHelper::runRox(args, options);
 
     dlg.m_elapsedTimer.stop();
-    dlg.setProgressState(100, 100, QStringLiteral("done"));
-    ProcessHelper::logRoxTiming(args, dlg.m_clock.elapsed(), proc.exitCode());
+    if (result.succeeded())
+        dlg.setProgressState(100, 100, QStringLiteral("done"));
     dlg.close();
 
-    QString filteredStdout;
-    for (const auto& line : QString::fromUtf8(stdoutBuf).split('\n')) {
-        if (!line.trimmed().startsWith(QStringLiteral("PROGRESS:")))
-            filteredStdout += line + '\n';
-    }
-
-    QString filteredStderr;
-    for (const auto& line : QString::fromUtf8(stderrBuf).split('\n')) {
-        if (!line.trimmed().startsWith(QStringLiteral("PROGRESS:")))
-            filteredStderr += line + '\n';
-    }
-
-    return {
-        proc.exitCode(),
-        filteredStdout.trimmed(),
-        filteredStderr.trimmed()
+    // Keep the historical contract: PROGRESS: lines are UI plumbing, not
+    // part of the result handed to callers.
+    auto stripProgress = [](const QString& text) {
+        QStringList kept;
+        for (const auto& line : text.split('\n')) {
+            if (!line.trimmed().startsWith(QStringLiteral("PROGRESS:")))
+                kept.append(line);
+        }
+        return kept.join('\n').trimmed();
     };
+    result.stdOut = stripProgress(result.stdOut);
+    result.stdErr = stripProgress(result.stdErr);
+    if (result.cancelled && result.stdErr.isEmpty())
+        result.stdErr = QStringLiteral("Cancelled");
+    if (result.timedOut && result.stdErr.isEmpty())
+        result.stdErr = QStringLiteral("Timeout");
+    return result;
 }

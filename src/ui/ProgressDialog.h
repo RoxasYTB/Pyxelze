@@ -17,6 +17,9 @@ public:
     static ProcessResult runRoxWithProgress(QWidget* parent, const QString& title, const QString& message, const QStringList& args);
     void setProgressState(qint64 current, qint64 total, const QString& step);
 
+signals:
+    void cancelRequested();
+
 private:
     void updateElapsed();
     void applyProgressStyle();

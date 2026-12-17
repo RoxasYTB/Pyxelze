@@ -373,7 +373,7 @@ void MainWindow::loadArchive(const QString& path) {
             m_statusProgress->setVisible(false);
             return;
         }
-    } else if (r.stdErr == QStringLiteral("Timeout")) {
+    } else if (r.timedOut) {
         m_currentArchive = prevArchive; m_allFiles = prevFiles; m_currentPath = prevPath; setWindowTitle(prevTitle);
         updateAddressBar(); if (!prevArchive.isEmpty()) refreshView();
         ErrorDialog::show(this, L::get("dialog.timeout"), {}, L::get("dialog.timeoutTitle"));
@@ -980,8 +980,8 @@ void MainWindow::showContextMenu(const QPoint& pos) {
 
     QMenu ctx(this);
     ctx.addAction(L::get("ctx.open"), this, [this] {
-        auto idx = currentView()->currentIndex();
-        if (idx.isValid()) itemDoubleClicked(idx);
+        auto current = currentView()->currentIndex();
+        if (current.isValid()) itemDoubleClicked(current);
     });
     ctx.addSeparator();
     ctx.addAction(L::get("ctx.extractTo"), this, &MainWindow::extractSelected);
@@ -991,9 +991,9 @@ void MainWindow::showContextMenu(const QPoint& pos) {
         auto destPath = QFileInfo(m_currentArchive).absolutePath();
         auto extractTemp = TempHelper::createTempDir(QStringLiteral("pyxelze_loc_extract"));
         QStringList requestedFiles;
-        for (const auto& idx : v->selectionModel()->selectedRows()) {
-            auto fullPath = m_model->data(idx, Qt::UserRole + 2).toString();
-            auto isFolder = m_model->data(idx, Qt::UserRole + 3).toBool();
+        for (const auto& row : v->selectionModel()->selectedRows()) {
+            auto fullPath = m_model->data(row, Qt::UserRole + 2).toString();
+            auto isFolder = m_model->data(row, Qt::UserRole + 3).toBool();
             if (fullPath.isEmpty()) continue;
             if (!isFolder) {
                 requestedFiles.append(fullPath);
@@ -1008,11 +1008,11 @@ void MainWindow::showContextMenu(const QPoint& pos) {
             return;
         }
         int ok = 0, fail = 0;
-        for (const auto& idx : v->selectionModel()->selectedRows()) {
-            auto vfVar = m_model->data(idx, Qt::UserRole + 1);
+        for (const auto& row : v->selectionModel()->selectedRows()) {
+            auto vfVar = m_model->data(row, Qt::UserRole + 1);
             if (!vfVar.isValid()) continue;
-            auto fullPath = m_model->data(idx, Qt::UserRole + 2).toString();
-            bool isFolder = m_model->data(idx, Qt::UserRole + 3).toBool();
+            auto fullPath = m_model->data(row, Qt::UserRole + 2).toString();
+            bool isFolder = m_model->data(row, Qt::UserRole + 3).toBool();
             if (!isFolder) {
                 auto src = ExtractionService::findExtractedFile(extractTemp, fullPath);
                 if (!src.isEmpty()) {

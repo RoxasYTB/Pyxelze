@@ -16,50 +16,9 @@
 #include <QSet>
 #include <QUuid>
 
-#ifdef Q_OS_WIN
-#include <windows.h>
-#endif
-#ifdef Q_OS_MAC
-#include <mach/mach.h>
-#include <mach/mach_host.h>
-#endif
-
-static quint64 getAvailableMemoryBytes() {
-#ifdef Q_OS_LINUX
-    QFile f("/proc/meminfo");
-    if (f.open(QIODevice::ReadOnly)) {
-        const auto data = QString::fromUtf8(f.readAll());
-        QRegularExpression re("MemAvailable:\\s+(\\d+) kB");
-        auto m = re.match(data);
-        if (m.hasMatch()) {
-            bool ok = false;
-            const quint64 kb = m.captured(1).toULongLong(&ok);
-            if (ok) return kb * 1024ULL;
-        }
-    }
-#endif
-#ifdef Q_OS_WIN
-    MEMORYSTATUSEX st;
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) return static_cast<quint64>(st.ullAvailPhys);
-#endif
-#ifdef Q_OS_MAC
-    mach_port_t host = mach_host_self();
-    vm_size_t page_size = 0;
-    host_page_size(host, &page_size);
-    vm_statistics64_data_t vmstat;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
-        const quint64 free_count = static_cast<quint64>(vmstat.free_count) + static_cast<quint64>(vmstat.inactive_count);
-        return free_count * static_cast<quint64>(page_size);
-    }
-#endif
-    return 0;
-}
-
 static QStringList ramBudgetArgList() {
     const quint64 reservedFree = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-    quint64 avail = getAvailableMemoryBytes();
+    const quint64 avail = ProcessHelper::availableMemoryBytes();
     quint64 budgetMb = 256;
     if (avail > reservedFree) {
         quint64 candidate = (avail - reservedFree) / (1024ULL * 1024ULL);
@@ -119,10 +78,22 @@ static QStringList buildFilesArgs(const QStringList& internalPaths) {
     return {QStringLiteral("--files"), QString::fromUtf8(QJsonDocument(files).toJson(QJsonDocument::Compact))};
 }
 
+// Join an archive-internal path onto outputDir, refusing anything that
+// escapes it ("../", absolute paths, drive-relative paths). Internal paths
+// come from the archive listing, i.e. from whoever crafted the archive;
+// the old plain join let findExtractedFile()/missingFiles() read and
+// report on files anywhere on disk.
 static QString extractedOutputPath(const QString& outputDir, const QString& internalPath) {
     auto rel = internalPath;
-    rel.replace('/', QDir::separator());
-    return QDir(outputDir).filePath(rel);
+    rel.replace('\\', '/');
+    const auto root = QDir::cleanPath(QFileInfo(outputDir).absoluteFilePath());
+    const auto joined = QDir::cleanPath(root + QLatin1Char('/') + rel);
+    if (joined != root && !joined.startsWith(root + QLatin1Char('/'))) {
+        Logger::log(QStringLiteral("Extraction: refusing internal path escaping output dir: %1")
+                        .arg(internalPath));
+        return {};
+    }
+    return joined;
 }
 
 static QStringList missingInternalPaths(const QString& outputDir, const QStringList& internalPaths) {
@@ -132,7 +103,8 @@ static QStringList missingInternalPaths(const QString& outputDir, const QStringL
         auto normalized = path.trimmed();
         if (normalized.isEmpty() || seen.contains(normalized)) continue;
         seen.insert(normalized);
-        if (!QFileInfo::exists(extractedOutputPath(outputDir, normalized)))
+        const auto candidate = extractedOutputPath(outputDir, normalized);
+        if (candidate.isEmpty() || !QFileInfo::exists(candidate))
             missing.append(normalized);
     }
     return missing;
@@ -248,9 +220,12 @@ static bool extractViaTempDir(QWidget* parent, const QString& archivePath, const
     }
 
     if (ProcessHelper::directoryHasEntries(tempDir)) {
-        TempHelper::moveContents(tempDir, outputDir);
+        const bool moved = TempHelper::moveContents(tempDir, outputDir);
         TempHelper::safeDelete(tempDir);
-        return true;
+        if (!moved)
+            Logger::log(QStringLiteral("ExtractViaTempDir: some files could not be moved to %1")
+                            .arg(outputDir));
+        return moved;
     }
 
     TempHelper::safeDelete(tempDir);
@@ -356,7 +331,7 @@ bool ExtractionService::decompressArchiveToDir(const QString& archivePath, const
 
 QString ExtractionService::findExtractedFile(const QString& tempOut, const QString& internalPath) {
     auto sourceFull = extractedOutputPath(tempOut, internalPath);
-    if (QFile::exists(sourceFull)) return sourceFull;
+    if (!sourceFull.isEmpty() && QFile::exists(sourceFull)) return sourceFull;
 
     QDir dir(tempOut);
     auto fileName = QFileInfo(internalPath).fileName();

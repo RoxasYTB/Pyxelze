@@ -114,10 +114,6 @@ QString findStoredKey() {
     return {};
 }
 
-QString findStoredHwid() {
-    return PlatformService::loadPreference(kHwidPreferenceKey, {}).toString().trimmed();
-}
-
 struct LicenseCheckResult {
     enum Status { Valid, Invalid, Offline };
     Status status;
