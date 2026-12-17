@@ -35,3 +35,17 @@ the asset size and GitHub's SHA256 digest when available. It never substitutes
 the latest engine for the pinned version. The integration test exercises
 Pyxelze's process runner and archive parser against the bundled CLI, including
 encrypted archives and selective extraction.
+
+Unit tests (process handling, archive-listing parsing, temp-dir safety,
+path-traversal guards) do not need the engine binary:
+
+```bash
+cmake -S . -B build -DPYXELZE_BUILD_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Optional CMake switches: `PYXELZE_WARNINGS_AS_ERRORS=ON` and
+`PYXELZE_SANITIZERS=ON` (AddressSanitizer + UBSan, GCC/Clang). CI
+(`.github/workflows/ci.yml`) builds and runs the unit tests on Linux,
+Windows and macOS for every push/PR, plus a sanitizer job on Linux.

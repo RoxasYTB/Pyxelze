@@ -15,8 +15,7 @@ static int runExtractHere(const QString& filePath) {
     auto info = QFileInfo(filePath);
     auto destDir = info.absolutePath() + QLatin1Char('/') + info.completeBaseName();
     QDir().mkpath(destDir);
-    ExtractionService::extractWithProgress(nullptr, filePath, destDir);
-    return 0;
+    return ExtractionService::extractWithProgress(nullptr, filePath, destDir) ? 0 : 1;
 }
 
 static int runExtractTo(const QString& filePath) {
@@ -25,14 +24,12 @@ static int runExtractTo(const QString& filePath) {
     if (dir.isEmpty()) return 0;
     auto destDir = dir + QLatin1Char('/') + QFileInfo(filePath).completeBaseName();
     QDir().mkpath(destDir);
-    ExtractionService::extractWithProgress(nullptr, filePath, destDir);
-    return 0;
+    return ExtractionService::extractWithProgress(nullptr, filePath, destDir) ? 0 : 1;
 }
 
 static int runEncode(const QString& filePath) {
     L::init();
-    CompressionService::compressDirectory(nullptr, filePath);
-    return 0;
+    return CompressionService::compressDirectory(nullptr, filePath) ? 0 : 1;
 }
 
 int main(int argc, char* argv[]) {
@@ -43,8 +40,9 @@ int main(int argc, char* argv[]) {
 
     QString action;
     QString fileToOpen;
-    for (int i = 1; i < argc; ++i) {
-        auto arg = QString::fromLocal8Bit(argv[i]);
+    // QApplication::arguments() is Unicode-correct on Windows, where argv
+    // is ANSI-encoded and mangles paths with non-ASCII characters.
+    for (const auto& arg : app.arguments().mid(1)) {
         if (arg == QStringLiteral("--extract-here") || arg == QStringLiteral("--extract-to") || arg == QStringLiteral("--encode")) {
             action = arg;
         } else if (!arg.startsWith('-')) {

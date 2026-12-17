@@ -30,10 +30,23 @@ static bool compressViaTempFile(QWidget* parent, const QString& dirPath, const Q
     auto args = buildEncodeArgs(dirPath, tempFile, passArgs);
     auto r = ProgressDialog::runRoxWithProgress(parent, L::get("compression.fallback"), L::get("compression.fallbackProgress"), args);
 
-    if (r.exitCode == 0 && QFile::exists(tempFile)) {
-        QFile::remove(outputFile);
-        if (QFile::rename(tempFile, outputFile))
-            return true;
+    if (r.succeeded() && QFile::exists(tempFile)) {
+        // Stage next to the destination first (same filesystem), then swap.
+        // The old code removed the existing output and then renamed across
+        // filesystems, which could fail and lose both files.
+        const auto staged = outputFile + QStringLiteral(".pyxelze-partial-")
+            + QUuid::createUuid().toString(QUuid::Id128);
+        bool stagedOk = QFile::rename(tempFile, staged);
+        if (!stagedOk)
+            stagedOk = QFile::copy(tempFile, staged);
+        if (stagedOk) {
+            QFile::remove(outputFile);
+            if (QFile::rename(staged, outputFile)) {
+                TempHelper::safeDeleteFile(tempFile);
+                return true;
+            }
+            QFile::remove(staged);
+        }
     }
     TempHelper::safeDeleteFile(tempFile);
     return false;
@@ -57,7 +70,7 @@ bool CompressionService::compressDirectory(QWidget* parent, const QString& dirPa
     auto args = buildEncodeArgs(dirPath, out, passArgs);
     auto r = ProgressDialog::runRoxWithProgress(parent, L::get("compression.encoding"), L::get("compression.encodingFile").replace(QStringLiteral("{0}"), QFileInfo(dirPath).fileName()), args);
 
-    if (r.exitCode == 0 && QFile::exists(out))
+    if (r.succeeded() && QFile::exists(out))
         return true;
 
     if (isAccessDenied(r.stdErr))

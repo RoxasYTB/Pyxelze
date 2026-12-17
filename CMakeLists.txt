@@ -14,7 +14,37 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
 endif()
 
+option(PYXELZE_BUILD_TESTS "Build unit tests (and Roxify integration tests when the binary is available)" OFF)
+option(PYXELZE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+option(PYXELZE_SANITIZERS "Build with AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
+
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg Concurrent)
+if(PYXELZE_BUILD_TESTS)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
+
+# Shared compile options for every Pyxelze target. Warnings are on by
+# default (they were previously whatever the compiler defaulted to);
+# -Werror stays opt-in so a new compiler warning never breaks releases.
+function(pyxelze_apply_compile_options target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+        if(PYXELZE_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE
+            -Wall -Wextra -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual)
+        if(PYXELZE_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+        if(PYXELZE_SANITIZERS)
+            target_compile_options(${target} PRIVATE
+                -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+endfunction()
 
 set(SOURCES
     src/main.cpp
@@ -78,6 +108,7 @@ qt_add_executable(pyxelze ${SOURCES})
 
 target_include_directories(pyxelze PRIVATE src)
 target_link_libraries(pyxelze PRIVATE Qt6::Widgets Qt6::Network Qt6::Svg Qt6::Concurrent)
+pyxelze_apply_compile_options(pyxelze)
 
 if(WIN32)
     set_target_properties(pyxelze PROPERTIES WIN32_EXECUTABLE TRUE)
@@ -160,27 +191,59 @@ install(TARGETS pyxelze
     BUNDLE DESTINATION .
 )
 
-option(PYXELZE_BUILD_TESTS "Build Roxify integration tests" OFF)
 if(PYXELZE_BUILD_TESTS)
-    if(NOT ROXIFY_NATIVE OR NOT EXISTS "${ROXIFY_NATIVE}")
-        message(FATAL_ERROR "Roxify integration tests require ROXIFY_NATIVE")
-    endif()
     enable_testing()
-    file(STRINGS "${CMAKE_SOURCE_DIR}/roxify-version.txt" ROXIFY_VERSION LIMIT_COUNT 1)
-    qt_add_executable(roxify_integration
-        tests/RoxifyIntegration.cpp
-        src/core/RoxRunner.cpp
+
+    # Unit tests: no roxify_native required, so they can run on every
+    # push/PR (see .github/workflows/ci.yml).
+    qt_add_executable(pyxelze_unit_tests
+        tests/UnitTests.cpp
         src/core/ProcessHelper.cpp
+        src/core/RoxRunner.cpp
         src/core/Logger.cpp
         src/archive/ArchiveParser.cpp
+        src/archive/ExtractionService.cpp
+        src/helpers/TempHelper.cpp
+        src/security/PassphraseManager.cpp
+        src/localization/Localization.cpp
+        src/platform/PlatformService.cpp
+        src/ui/ProgressDialog.cpp
+        src/ui/PassphraseDialog.cpp
+        src/ui/ThemeManager.cpp
+        resources/resources.qrc
     )
-    target_include_directories(roxify_integration PRIVATE src)
-    target_link_libraries(roxify_integration PRIVATE Qt6::Widgets)
-    target_compile_definitions(roxify_integration PRIVATE ROXIFY_EXPECTED_VERSION="${ROXIFY_VERSION}")
-    add_custom_command(TARGET roxify_integration POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:roxify_integration>/roxify"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ROXIFY_NATIVE}" "$<TARGET_FILE_DIR:roxify_integration>/roxify/${_rox_bin}"
-    )
-    add_test(NAME roxify_roundtrip COMMAND roxify_integration)
-    set_tests_properties(roxify_roundtrip PROPERTIES TIMEOUT 120)
+    target_include_directories(pyxelze_unit_tests PRIVATE src)
+    target_link_libraries(pyxelze_unit_tests PRIVATE
+        Qt6::Widgets Qt6::Network Qt6::Svg Qt6::Concurrent Qt6::Test)
+    pyxelze_apply_compile_options(pyxelze_unit_tests)
+    add_test(NAME unit_tests COMMAND pyxelze_unit_tests)
+    set_tests_properties(unit_tests PROPERTIES
+        TIMEOUT 120
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    # Integration tests against the real roxify_native binary. They used
+    # to be a hard configure error when the binary was missing, which made
+    # PYXELZE_BUILD_TESTS unusable for plain unit-test runs.
+    if(ROXIFY_NATIVE AND EXISTS "${ROXIFY_NATIVE}")
+        file(STRINGS "${CMAKE_SOURCE_DIR}/roxify-version.txt" ROXIFY_VERSION LIMIT_COUNT 1)
+        qt_add_executable(roxify_integration
+            tests/RoxifyIntegration.cpp
+            src/core/RoxRunner.cpp
+            src/core/ProcessHelper.cpp
+            src/core/Logger.cpp
+            src/archive/ArchiveParser.cpp
+        )
+        target_include_directories(roxify_integration PRIVATE src)
+        target_link_libraries(roxify_integration PRIVATE Qt6::Widgets)
+        pyxelze_apply_compile_options(roxify_integration)
+        target_compile_definitions(roxify_integration PRIVATE ROXIFY_EXPECTED_VERSION="${ROXIFY_VERSION}")
+        add_custom_command(TARGET roxify_integration POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:roxify_integration>/roxify"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ROXIFY_NATIVE}" "$<TARGET_FILE_DIR:roxify_integration>/roxify/${_rox_bin}"
+        )
+        add_test(NAME roxify_roundtrip COMMAND roxify_integration)
+        set_tests_properties(roxify_roundtrip PROPERTIES TIMEOUT 120)
+    else()
+        message(STATUS "roxify_native not available: skipping integration tests, unit tests only")
+    endif()
 endif()

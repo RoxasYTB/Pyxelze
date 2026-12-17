@@ -3,14 +3,18 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
-#include <QProcess>
+#include <QMutex>
 #include <QStandardPaths>
 
+static QMutex s_mutex;
 static QString s_roxPath;
 
 static bool tryPath(const QString& path) {
-    if (QFileInfo::exists(path)) {
-        s_roxPath = path;
+    // exists() alone accepted a directory (or a non-executable file) named
+    // roxify_native, which then failed every run with a confusing error.
+    const QFileInfo info(path);
+    if (info.isFile() && info.isExecutable()) {
+        s_roxPath = info.absoluteFilePath();
         return true;
     }
     return false;
@@ -48,29 +52,30 @@ static void resolve() {
     auto fromPath = QStandardPaths::findExecutable(QStringLiteral("roxify_native"));
     if (!fromPath.isEmpty()) { s_roxPath = fromPath; return; }
 
-    QProcess npmRoot;
-    npmRoot.start(QStringLiteral("npm"), {QStringLiteral("root"), QStringLiteral("-g")});
-    if (npmRoot.waitForFinished(3000) && npmRoot.exitCode() == 0) {
-        auto npmDir = QString::fromUtf8(npmRoot.readAllStandardOutput()).trimmed();
-        if (tryPath(npmDir + QStringLiteral("/roxify/dist/roxify_native"))) return;
-        if (tryPath(npmDir + QStringLiteral("/roxify/target/release/roxify_native"))) return;
-    }
+    // NOTE: there used to be a fallback spawning `npm root -g` here. It
+    // blocked first use for up to 3 s, executed whatever `npm` was first
+    // in PATH, and trusted a globally-installed package. The bundled
+    // binary, system locations and PATH lookup above cover real installs.
 #endif
 }
 
 QString RoxRunner::roxPath() {
+    QMutexLocker lock(&s_mutex);
+    // Re-validate the cache: the binary may have been moved/deleted since
+    // it was resolved (e.g. app updated in place).
+    if (!s_roxPath.isEmpty() && !QFileInfo(s_roxPath).isExecutable())
+        s_roxPath.clear();
     resolve();
     return s_roxPath;
 }
 
 bool RoxRunner::isAvailable() {
-    resolve();
-    return !s_roxPath.isEmpty();
+    return !roxPath().isEmpty();
 }
 
 QString RoxRunner::roxDirectory() {
-    resolve();
-    return s_roxPath.isEmpty() ? QString() : QFileInfo(s_roxPath).absolutePath();
+    const auto path = roxPath();
+    return path.isEmpty() ? QString() : QFileInfo(path).absolutePath();
 }
 
 bool RoxRunner::tryCheckRox(QString& error) {

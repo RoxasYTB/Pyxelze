@@ -2,13 +2,12 @@
 #include "RoxRunner.h"
 #include "Logger.h"
 #include <QDir>
-#include <QApplication>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
+#include <QProcess>
 #include <QRegularExpression>
-#include <QTextStream>
-#include <QIODevice>
-#include <QDateTime>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -24,21 +23,29 @@ static bool shouldLogRoxTiming(const QStringList& args) {
     return command == QStringLiteral("encode") || command == QStringLiteral("decompress");
 }
 
-static QStringList sanitizeRoxArgs(const QStringList& args) {
+QStringList ProcessHelper::sanitizeArgsForLog(const QStringList& args) {
     QStringList sanitized;
     sanitized.reserve(args.size());
 
     for (int index = 0; index < args.size(); ++index) {
         const auto& arg = args.at(index);
-        sanitized.append(arg);
 
-        if (arg == QStringLiteral("--passphrase") && index + 1 < args.size()) {
-            sanitized.append(QStringLiteral("***"));
-            ++index;
+        // --passphrase=secret form (the two-argument form is handled below).
+        if (arg.startsWith(QStringLiteral("--passphrase="))) {
+            sanitized.append(QStringLiteral("--passphrase=***"));
+            continue;
+        }
+        if (arg.startsWith(QStringLiteral("--files="))) {
+            sanitized.append(QStringLiteral("--files=<json:%1 bytes>")
+                                 .arg(arg.mid(8).toUtf8().size()));
             continue;
         }
 
-        if (arg == QStringLiteral("--files") && index + 1 < args.size()) {
+        sanitized.append(arg);
+        if (arg == QStringLiteral("--passphrase") && index + 1 < args.size()) {
+            sanitized.append(QStringLiteral("***"));
+            ++index;
+        } else if (arg == QStringLiteral("--files") && index + 1 < args.size()) {
             sanitized.append(QStringLiteral("<json:%1 bytes>").arg(args.at(index + 1).toUtf8().size()));
             ++index;
         }
@@ -47,120 +54,231 @@ static QStringList sanitizeRoxArgs(const QStringList& args) {
     return sanitized;
 }
 
-ProcessResult ProcessHelper::runProcess(const QString& program, const QStringList& args, int timeoutMs) {
+quint64 ProcessHelper::availableMemoryBytes() {
+#ifdef Q_OS_LINUX
+    QFile f(QStringLiteral("/proc/meminfo"));
+    if (f.open(QIODevice::ReadOnly)) {
+        // MemAvailable is near the top; don't read the whole file.
+        const auto data = QString::fromUtf8(f.read(4096));
+        static const QRegularExpression re(QStringLiteral(R"(MemAvailable:\s+(\d+) kB)"));
+        const auto m = re.match(data);
+        if (m.hasMatch()) {
+            bool ok = false;
+            const quint64 kb = m.captured(1).toULongLong(&ok);
+            if (ok) return kb * 1024ULL;
+        }
+    }
+#endif
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st))
+        return static_cast<quint64>(st.ullAvailPhys);
+#endif
+#ifdef Q_OS_MAC
+    mach_port_t host = mach_host_self();
+    vm_size_t pageSize = 0;
+    host_page_size(host, &pageSize);
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+        const quint64 pages = static_cast<quint64>(vmstat.free_count)
+                            + static_cast<quint64>(vmstat.inactive_count);
+        return pages * static_cast<quint64>(pageSize);
+    }
+#endif
+    return 0;
+}
+
+namespace {
+
+// Bounded capture for one channel. The old implementation kept up to
+// ~1.5 GiB per channel (sized from free RAM) and copied the whole buffer
+// with QByteArray::right() every 50 ms once full.
+struct ChannelCapture {
+    QByteArray data;        // kept bytes (head for stdout, tail for stderr)
+    QByteArray pendingLine; // bytes not yet terminated by '\n'
+    qsizetype cap = 0;
+    bool keepTail = false;
+    bool truncated = false;
+    std::function<void(const QString&)> onLine;
+
+    void append(const QByteArray& chunk) {
+        if (chunk.isEmpty()) return;
+
+        if (onLine) {
+            pendingLine += chunk;
+            qsizetype start = 0;
+            while (true) {
+                const qsizetype idx = pendingLine.indexOf('\n', start);
+                if (idx < 0) break;
+                onLine(QString::fromUtf8(pendingLine.mid(start, idx - start)).trimmed());
+                start = idx + 1;
+            }
+            pendingLine.remove(0, start);
+            // A child that never emits '\n' must not grow this without bound.
+            if (pendingLine.size() > 1024 * 1024) {
+                onLine(QString::fromUtf8(pendingLine).trimmed());
+                pendingLine.clear();
+            }
+        }
+
+        if (keepTail) {
+            data += chunk;
+            if (data.size() > cap) {
+                // Amortised trim: only memmove once we are well past the cap.
+                if (data.size() > cap + cap / 4) {
+                    data.remove(0, data.size() - cap);
+                    truncated = true;
+                }
+            }
+        } else if (data.size() < cap) {
+            if (chunk.size() > cap - data.size())
+                truncated = true;
+            data += chunk.left(cap - data.size());
+        } else {
+            truncated = true;
+        }
+    }
+
+    void finish() {
+        if (keepTail && data.size() > cap) {
+            data.remove(0, data.size() - cap);
+            truncated = true;
+        }
+        if (onLine && !pendingLine.isEmpty()) {
+            onLine(QString::fromUtf8(pendingLine).trimmed());
+            pendingLine.clear();
+        }
+    }
+};
+
+} // namespace
+
+ProcessResult ProcessHelper::runProcess(const QString& program, const QStringList& args,
+                                        const ProcessOptions& options) {
+    ProcessResult result;
+
     QProcess proc;
     proc.setProcessChannelMode(QProcess::SeparateChannels);
-    proc.start(program, args);
+    // Never let the child block on (or consume) our stdin.
+    proc.setStandardInputFile(QProcess::nullDevice());
 
-    if (!proc.waitForStarted(5000))
-        return {-1, {}, QStringLiteral("Failed to start process")};
+    ChannelCapture outCapture{ {}, {}, options.maxOutputBytes, false, false, options.onStdoutLine };
+    ChannelCapture errCapture{ {}, {}, options.maxOutputBytes, true, false, options.onStderrLine };
+
+    QObject::connect(&proc, &QProcess::readyReadStandardOutput, &proc,
+                     [&] { outCapture.append(proc.readAllStandardOutput()); });
+    QObject::connect(&proc, &QProcess::readyReadStandardError, &proc,
+                     [&] { errCapture.append(proc.readAllStandardError()); });
 
     QElapsedTimer timer;
     timer.start();
+    proc.start(program, args);
+    if (!proc.waitForStarted(5000)) {
+        result.failedToStart = true;
+        result.stdErr = QStringLiteral("Failed to start process: %1").arg(proc.errorString());
+        return result;
+    }
 
-    auto getAvailableMemoryBytes = []() -> quint64 {
-#ifdef Q_OS_LINUX
-        QFile f("/proc/meminfo");
-        if (f.open(QIODevice::ReadOnly)) {
-                const auto data = QString::fromUtf8(f.readAll());
-                QRegularExpression re("MemAvailable:\\s+(\\d+) kB");
-                auto m = re.match(data);
-                if (m.hasMatch()) {
-                    bool ok = false;
-                    const quint64 kb = m.captured(1).toULongLong(&ok);
-                    if (ok) return kb * 1024ULL;
-                }
-        }
-#endif
-#ifdef Q_OS_WIN
-        MEMORYSTATUSEX st;
-        st.dwLength = sizeof(st);
-        if (GlobalMemoryStatusEx(&st)) {
-            return static_cast<quint64>(st.ullAvailPhys);
-        }
-#endif
-#ifdef Q_OS_MAC
-        mach_port_t host = mach_host_self();
-        vm_size_t page_size = 0;
-        host_page_size(host, &page_size);
-        vm_statistics64_data_t vmstat;
-        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
-            const quint64 free_count = static_cast<quint64>(vmstat.free_count) + static_cast<quint64>(vmstat.inactive_count);
-            return free_count * static_cast<quint64>(page_size);
-        }
-#endif
-        return 0;
+    // Event-loop wait instead of the old waitForFinished(50)+processEvents()
+    // poll: output is drained as it arrives (no pipe deadlock, no busy
+    // wakeups), the UI still repaints, and by default user input is excluded
+    // so this synchronous call cannot be re-entered mid-operation.
+    QEventLoop loop;
+    QTimer watchdog;
+    watchdog.setInterval(100);
+    bool stopRequested = false;
+
+    auto requestStop = [&] {
+        if (stopRequested) return;
+        stopRequested = true;
+        proc.terminate();
+        // Grace period, then force-kill a child that ignores SIGTERM /
+        // WM_CLOSE. QProcess::terminate() is a no-op for console children
+        // on Windows, so this escalation matters there.
+        QTimer::singleShot(2000, &proc, [&] {
+            if (proc.state() != QProcess::NotRunning)
+                proc.kill();
+        });
     };
 
-    QByteArray outBuf;
-    QByteArray errBuf;
+    QObject::connect(&proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                     &loop, &QEventLoop::quit);
+    QObject::connect(&watchdog, &QTimer::timeout, &loop, [&] {
+        if (options.cancelFlag && options.cancelFlag->load()) {
+            result.cancelled = true;
+            requestStop();
+        } else if (options.timeoutMs > 0 && timer.elapsed() > options.timeoutMs) {
+            result.timedOut = true;
+            requestStop();
+        }
+        if (proc.state() == QProcess::NotRunning)
+            loop.quit();
+    });
+    watchdog.start();
 
-    const quint64 reservedFreeBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-    quint64 avail = getAvailableMemoryBytes();
-    quint64 maxTotalBuf = 0;
-    if (avail > reservedFreeBytes) {
-        maxTotalBuf = avail - reservedFreeBytes;
-
-        const quint64 hardCap = 3ULL * 1024ULL * 1024ULL * 1024ULL;
-        if (maxTotalBuf > hardCap) maxTotalBuf = hardCap;
-    } else {
-
-        maxTotalBuf = 256ULL * 1024ULL * 1024ULL;
+    if (proc.state() != QProcess::NotRunning) {
+        loop.exec(options.excludeUserInput ? QEventLoop::ExcludeUserInputEvents
+                                            : QEventLoop::AllEvents);
     }
-    const qsizetype MAX_BUF = static_cast<qsizetype>(qMin<quint64>(maxTotalBuf / 2ULL,  ((quint64)INT_MAX)));
+    watchdog.stop();
 
-    while (proc.state() != QProcess::NotRunning && !proc.waitForFinished(50)) {
-        QApplication::processEvents();
-        if (proc.state() == QProcess::NotRunning) break;
+    // Drain whatever arrived between the last readyRead and exit.
+    outCapture.append(proc.readAllStandardOutput());
+    errCapture.append(proc.readAllStandardError());
+    outCapture.finish();
+    errCapture.finish();
 
-        auto o = proc.readAllStandardOutput();
-        if (!o.isEmpty()) {
-            outBuf.append(o);
-            if (outBuf.size() > MAX_BUF) outBuf = outBuf.right(MAX_BUF);
-        }
+    result.crashed = (proc.exitStatus() == QProcess::CrashExit);
+    result.exitCode = result.crashed ? -1 : proc.exitCode();
+    if (result.timedOut || result.cancelled)
+        result.exitCode = -1;
+    result.stdOut = QString::fromUtf8(outCapture.data);
+    result.stdErr = QString::fromUtf8(errCapture.data);
+    result.outputTruncated = outCapture.truncated || errCapture.truncated;
+    if (result.outputTruncated)
+        Logger::log(QStringLiteral("Process output truncated at %1 bytes/channel: %2")
+                        .arg(options.maxOutputBytes).arg(program));
+    return result;
+}
 
-        auto e = proc.readAllStandardError();
-        if (!e.isEmpty()) {
-            errBuf.append(e);
-            if (errBuf.size() > MAX_BUF) errBuf = errBuf.right(MAX_BUF);
-        }
+ProcessResult ProcessHelper::runProcess(const QString& program, const QStringList& args, int timeoutMs) {
+    ProcessOptions options;
+    options.timeoutMs = timeoutMs;
+    return runProcess(program, args, options);
+}
 
-        if (timer.elapsed() > timeoutMs) {
-            proc.kill();
-            proc.waitForFinished(2000);
-            return {-1, {}, QStringLiteral("Timeout")};
-        }
+ProcessResult ProcessHelper::runRox(const QStringList& args, const ProcessOptions& options) {
+    const auto roxPath = RoxRunner::roxPath();
+    if (roxPath.isEmpty()) {
+        ProcessResult result;
+        result.failedToStart = true;
+        result.stdErr = QStringLiteral("roxify_native not found");
+        return result;
     }
 
-    outBuf.append(proc.readAllStandardOutput());
-    errBuf.append(proc.readAllStandardError());
-    if (outBuf.size() > MAX_BUF) outBuf = outBuf.right(MAX_BUF);
-    if (errBuf.size() > MAX_BUF) errBuf = errBuf.right(MAX_BUF);
-
-    return { proc.exitCode(), QString::fromUtf8(outBuf), QString::fromUtf8(errBuf) };
+    QElapsedTimer timer;
+    timer.start();
+    const auto result = runProcess(roxPath, args, options);
+    logRoxTiming(args, timer.elapsed(), result.exitCode);
+    // NOTE: the old code also appended stderr to a predictable, world-
+    // writable /tmp/roxify_debug.log (symlink-attackable, broken on
+    // Windows, and it could contain unsanitised output). Debug output now
+    // goes through Logger, which lives in the per-user app-data directory.
+    if (!result.stdErr.isEmpty()
+        && (result.stdErr.contains(QStringLiteral("[PACK]"))
+            || result.stdErr.contains(QStringLiteral("DEBUG")))) {
+        Logger::log(QStringLiteral("[ROX][DEBUG] %1").arg(result.stdErr.left(8192)));
+    }
+    return result;
 }
 
 ProcessResult ProcessHelper::runRox(const QStringList& args, int timeoutMs) {
-    auto roxPath = RoxRunner::roxPath();
-    if (roxPath.isEmpty())
-        return {-1, {}, QStringLiteral("roxify_native not found")};
-
-    QElapsedTimer timer;
-    timer.start();
-    const auto result = runProcess(roxPath, args, timeoutMs);
-    logRoxTiming(args, timer.elapsed(), result.exitCode);
-
-    if (!result.stdErr.isEmpty() && (result.stdErr.contains("[PACK]") || result.stdErr.contains("DEBUG"))) {
-        QFile debugLog("/tmp/roxify_debug.log");
-        if (debugLog.open(QIODevice::Append | QIODevice::Text)) {
-            QTextStream stream(&debugLog);
-            stream << QDateTime::currentDateTime().toString(Qt::ISODate) << " - " << result.stdErr << "\n";
-            debugLog.close();
-        }
-    }
-
-    return result;
+    ProcessOptions options;
+    options.timeoutMs = timeoutMs;
+    return runRox(args, options);
 }
 
 bool ProcessHelper::directoryHasEntries(const QString& path) {
@@ -176,6 +294,6 @@ void ProcessHelper::logRoxTiming(const QStringList& args, qint64 elapsedMs, int 
             .arg(args.first())
             .arg(elapsedMs)
             .arg(exitCode)
-            .arg(sanitizeRoxArgs(args).join(' '))
+            .arg(sanitizeArgsForLog(args).join(QLatin1Char(' ')))
     );
 }
